@@ -16,8 +16,11 @@ use std::time::{Duration, Instant};
 use brigade_verify_engine::work_plan::PLANNER_TIMEOUT_SECS;
 use brigade_verify_engine::work_push::{DEFAULT_BUDGET_MS, INPUT_BYTES};
 use brigade_verify_engine::{
+    CHANGED_LINES_SIDECAR_FILENAME, ChangedLinesDetail, ChangedLinesDetailStorage,
+    ChangedLinesReport, MAX_CHANGED_LINES_SIDECAR_BYTES, MAX_INLINE_CHANGED_LINES_BYTES,
     PYTEST_OPTION_GUIDANCE, PushCheckRequest, PushRefResult, RequiredPlanOptions,
-    RequiredPlanPayload, evaluate_push_check, plan_required, terminal_text,
+    RequiredPlanPayload, evaluate_push_check, is_safe_sidecar_filename, plan_required,
+    terminal_text,
 };
 use brigade_work::json::shlex_quote;
 use clap::{Args, Subcommand};
@@ -27,11 +30,16 @@ use serde_json::{Map as JsonMap, Value as JsonValue};
 use crate::CommandOutcome;
 use crate::commands::work_verify_blood::{WorkVerifyBloodArgs, dispatch as dispatch_blood};
 use crate::commands::work_verify_ci::{WorkVerifyCiArgs, run_verify_ci};
+use crate::commands::work_verify_lifecycle::sha256_bytes_hex;
 use crate::commands::work_verify_push_gate::{
     WorkVerifyPushGateArgs, dispatch as dispatch_push_gate,
 };
 use crate::commands::work_verify_run::{WorkVerifyRunArgs, run_verify_run};
 use crate::commands::{expand_user, json_pretty, not_ported_subcommand, short_text};
+#[cfg(unix)]
+use crate::hooks::unix_io::{
+    AnchoredDir, O_CLOEXEC, O_NOFOLLOW, O_NONBLOCK, O_RDONLY, open_child, open_directory_nofollow,
+};
 
 #[path = "work_verify_plan.rs"]
 mod plan;
@@ -356,13 +364,302 @@ fn verify_identity_fields(map: &JsonMap<String, JsonValue>) -> Option<(&str, &st
     Some((baseline, fingerprint, patch_hash))
 }
 
+pub(super) fn prepare_changed_lines_receipt_value(
+    target: &Path,
+    run_dir: &Path,
+    run_id: &str,
+    report: &ChangedLinesReport,
+) -> Result<JsonValue, String> {
+    let cl_val = serde_json::to_value(report)
+        .map_err(|err| format!("serializing changed_lines report: {err}"))?;
+    if json_pretty(&cl_val).len() <= MAX_INLINE_CHANGED_LINES_BYTES {
+        return Ok(cl_val);
+    }
+
+    let mut sidecar_bytes = serde_json::to_vec(report)
+        .map_err(|err| format!("serializing changed_lines sidecar: {err}"))?;
+    sidecar_bytes.push(b'\n');
+    let byte_len = sidecar_bytes.len();
+    if byte_len > MAX_CHANGED_LINES_SIDECAR_BYTES {
+        let summary = report.summary_only(ChangedLinesDetail::omitted(
+            report,
+            Some(byte_len as u64),
+            format!(
+                "changed_lines detail exceeds sidecar limit ({byte_len} > {MAX_CHANGED_LINES_SIDECAR_BYTES} bytes)"
+            ),
+        ));
+        return serde_json::to_value(&summary)
+            .map_err(|err| format!("serializing changed_lines summary: {err}"));
+    }
+
+    match write_changed_lines_sidecar(target, run_dir, run_id, &sidecar_bytes) {
+        Ok(()) => {
+            let digest = sha256_bytes_hex(&sidecar_bytes);
+            let summary = report.summary_only(ChangedLinesDetail::sidecar(
+                report,
+                CHANGED_LINES_SIDECAR_FILENAME,
+                digest,
+                byte_len as u64,
+            ));
+            serde_json::to_value(&summary)
+                .map_err(|err| format!("serializing changed_lines summary: {err}"))
+        }
+        Err(err) => {
+            let summary = report.summary_only(ChangedLinesDetail::omitted(
+                report,
+                Some(byte_len as u64),
+                format!("failed to write changed_lines sidecar: {err}"),
+            ));
+            serde_json::to_value(&summary)
+                .map_err(|err| format!("serializing changed_lines summary: {err}"))
+        }
+    }
+}
+
+#[cfg(unix)]
+fn write_changed_lines_sidecar(
+    target: &Path,
+    _run_dir: &Path,
+    run_id: &str,
+    bytes: &[u8],
+) -> Result<(), String> {
+    if !is_safe_sidecar_filename(run_id) {
+        return Err("unsafe verification run id".to_string());
+    }
+    let components = [".brigade", "work", "verify-runs", run_id];
+    let Some(anchored) = AnchoredDir::open_chain(target, &components)? else {
+        return Err("verification run directory is missing or unsafe".to_string());
+    };
+    anchored.write_file_atomic(CHANGED_LINES_SIDECAR_FILENAME, bytes, 0o600)
+}
+
+#[cfg(not(unix))]
+fn write_changed_lines_sidecar(
+    _target: &Path,
+    run_dir: &Path,
+    _run_id: &str,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let dir_meta = fs::symlink_metadata(run_dir)
+        .map_err(|err| format!("inspecting {}: {err}", run_dir.display()))?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Err("verification run directory is not a plain directory".to_string());
+    }
+    let dest = run_dir.join(CHANGED_LINES_SIDECAR_FILENAME);
+    if let Ok(meta) = fs::symlink_metadata(&dest) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err("sidecar destination is not a regular file".to_string());
+        }
+    }
+    let tmp = run_dir.join(format!(
+        ".{CHANGED_LINES_SIDECAR_FILENAME}.tmp.{}",
+        std::process::id()
+    ));
+    fs::write(&tmp, bytes).map_err(|err| format!("writing {}: {err}", tmp.display()))?;
+    fs::rename(&tmp, &dest).map_err(|err| {
+        let _ = fs::remove_file(&tmp);
+        format!("renaming {} to {}: {err}", tmp.display(), dest.display())
+    })
+}
+
+#[cfg(unix)]
+fn read_changed_lines_sidecar_bytes(run_dir: &Path, filename: &str) -> Result<Vec<u8>, String> {
+    use std::os::unix::fs::MetadataExt;
+    if !is_safe_sidecar_filename(filename) {
+        return Err("unsafe changed_lines sidecar path".to_string());
+    }
+    let dir_file =
+        open_directory_nofollow(run_dir).map_err(|err| format!("run directory unsafe: {err}"))?;
+    let dir_meta = dir_file
+        .metadata()
+        .map_err(|err| format!("inspecting run directory: {err}"))?;
+    if !dir_meta.is_dir() {
+        return Err("run directory is not a directory".to_string());
+    }
+    let mut file = open_child(
+        &dir_file,
+        filename,
+        O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
+        0,
+    )
+    .map_err(|err| format!("opening changed_lines sidecar: {err}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|err| format!("inspecting changed_lines sidecar: {err}"))?;
+    if !meta.is_file() || meta.nlink() > 1 {
+        return Err("changed_lines sidecar is not a single-link regular file".to_string());
+    }
+    if meta.uid() != dir_meta.uid() {
+        return Err("changed_lines sidecar owner does not match run directory".to_string());
+    }
+    let mode = meta.mode() & 0o777;
+    if (mode & 0o077) != 0 {
+        return Err(format!(
+            "changed_lines sidecar permissions {mode:04o} are not owner-only"
+        ));
+    }
+    if meta.len() > MAX_CHANGED_LINES_SIDECAR_BYTES as u64 {
+        return Err(format!(
+            "changed_lines sidecar exceeds limit ({} > {MAX_CHANGED_LINES_SIDECAR_BYTES} bytes)",
+            meta.len()
+        ));
+    }
+    let mut buf = Vec::new();
+    std::io::Read::take(&mut file, MAX_CHANGED_LINES_SIDECAR_BYTES as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|err| format!("reading changed_lines sidecar: {err}"))?;
+    if buf.len() > MAX_CHANGED_LINES_SIDECAR_BYTES {
+        return Err(format!(
+            "changed_lines sidecar exceeds limit (> {MAX_CHANGED_LINES_SIDECAR_BYTES} bytes)"
+        ));
+    }
+    Ok(buf)
+}
+
+#[cfg(not(unix))]
+fn read_changed_lines_sidecar_bytes(run_dir: &Path, filename: &str) -> Result<Vec<u8>, String> {
+    if !is_safe_sidecar_filename(filename) {
+        return Err("unsafe changed_lines sidecar path".to_string());
+    }
+    let dir_meta =
+        fs::symlink_metadata(run_dir).map_err(|err| format!("inspecting run directory: {err}"))?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Err("run directory is not a plain directory".to_string());
+    }
+    let path = run_dir.join(filename);
+    let meta = fs::symlink_metadata(&path)
+        .map_err(|err| format!("inspecting changed_lines sidecar: {err}"))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err("changed_lines sidecar is not a regular file".to_string());
+    }
+    if meta.len() > MAX_CHANGED_LINES_SIDECAR_BYTES as u64 {
+        return Err(format!(
+            "changed_lines sidecar exceeds limit ({} > {MAX_CHANGED_LINES_SIDECAR_BYTES} bytes)",
+            meta.len()
+        ));
+    }
+    let mut file =
+        fs::File::open(&path).map_err(|err| format!("opening changed_lines sidecar: {err}"))?;
+    let opened = file
+        .metadata()
+        .map_err(|err| format!("inspecting changed_lines sidecar: {err}"))?;
+    if !opened.is_file() || opened.len() > MAX_CHANGED_LINES_SIDECAR_BYTES as u64 {
+        return Err("changed_lines sidecar is invalid or oversized".to_string());
+    }
+    let mut buf = Vec::new();
+    std::io::Read::take(&mut file, MAX_CHANGED_LINES_SIDECAR_BYTES as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|err| format!("reading changed_lines sidecar: {err}"))?;
+    if buf.len() > MAX_CHANGED_LINES_SIDECAR_BYTES {
+        return Err(format!(
+            "changed_lines sidecar exceeds limit (> {MAX_CHANGED_LINES_SIDECAR_BYTES} bytes)"
+        ));
+    }
+    Ok(buf)
+}
+
+fn load_verified_changed_lines_sidecar(
+    run_dir: &Path,
+    summary: &ChangedLinesReport,
+    detail: &ChangedLinesDetail,
+) -> Result<ChangedLinesReport, String> {
+    let filename = detail
+        .path
+        .as_deref()
+        .ok_or_else(|| "missing changed_lines sidecar path".to_string())?;
+    let expected_sha = detail
+        .sha256
+        .as_deref()
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| "missing or invalid changed_lines sidecar sha256".to_string())?;
+    let bytes = read_changed_lines_sidecar_bytes(run_dir, filename)?;
+    if let Some(expected_len) = detail.bytes {
+        if bytes.len() as u64 != expected_len {
+            return Err(format!(
+                "changed_lines sidecar size mismatch (expected {expected_len}, got {})",
+                bytes.len()
+            ));
+        }
+    }
+    let actual_sha = sha256_bytes_hex(&bytes);
+    if !actual_sha.eq_ignore_ascii_case(expected_sha) {
+        return Err("changed_lines sidecar sha256 mismatch".to_string());
+    }
+    let loaded: ChangedLinesReport = serde_json::from_slice(&bytes)
+        .map_err(|err| format!("invalid changed_lines sidecar JSON: {err}"))?;
+    if !summary.matches_summary(&loaded) {
+        return Err("changed_lines sidecar summary mismatch".to_string());
+    }
+    Ok(loaded)
+}
+
+/// Hydrate spilled `changed_lines` detail from the verified sidecar inside `run_dir`.
+///
+/// Fails closed without dropping the receipt or losing its verdict: if the sidecar
+/// is missing, unsafe, tampered, oversized, or mismatched, detail arrays remain empty
+/// and `changed_lines.detail` is marked `storage = "unavailable"` with the reason.
+pub(super) fn hydrate_changed_lines_detail(
+    run_dir: &Path,
+    receipt: &mut JsonMap<String, JsonValue>,
+) {
+    let Some(cl_val) = receipt.get("changed_lines") else {
+        return;
+    };
+    let Ok(mut cl) = serde_json::from_value::<ChangedLinesReport>(cl_val.clone()) else {
+        return;
+    };
+    let Some(mut detail) = cl.detail.clone() else {
+        return;
+    };
+    if detail.storage != ChangedLinesDetailStorage::Sidecar {
+        return;
+    }
+    match load_verified_changed_lines_sidecar(run_dir, &cl, &detail) {
+        Ok(loaded) => {
+            cl.files = loaded.files;
+            cl.unmeasured_files = loaded.unmeasured_files;
+            cl.binary_files = loaded.binary_files;
+            cl.deleted_files = loaded.deleted_files;
+            cl.unused_waivers = loaded.unused_waivers;
+            if let Ok(updated) = serde_json::to_value(&cl) {
+                receipt.insert("changed_lines".into(), updated);
+            }
+        }
+        Err(reason) => {
+            cl.files.clear();
+            cl.unmeasured_files.clear();
+            cl.binary_files.clear();
+            cl.deleted_files.clear();
+            cl.unused_waivers.clear();
+            detail.storage = ChangedLinesDetailStorage::Unavailable;
+            detail.error = Some(reason);
+            cl.detail = Some(detail);
+            if let Ok(updated) = serde_json::to_value(&cl) {
+                receipt.insert("changed_lines".into(), updated);
+            }
+        }
+    }
+}
+
 pub(super) fn read_verify_receipt(run_dir: &Path) -> Option<JsonMap<String, JsonValue>> {
     let receipt_path = run_dir.join("receipt.json");
-    if !receipt_path.is_file() {
+    let meta = fs::symlink_metadata(&receipt_path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
         return None;
     }
-    let raw = fs::read_to_string(&receipt_path).ok()?;
-    let JsonValue::Object(mut data) = serde_json::from_str::<JsonValue>(&raw).ok()? else {
+    if meta.len() > MAX_CHANGED_LINES_SIDECAR_BYTES as u64 {
+        return None;
+    }
+    let mut file = fs::File::open(&receipt_path).ok()?;
+    let mut bytes = Vec::new();
+    std::io::Read::take(&mut file, MAX_CHANGED_LINES_SIDECAR_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > MAX_CHANGED_LINES_SIDECAR_BYTES {
+        return None;
+    }
+    let raw = std::str::from_utf8(&bytes).ok()?;
+    let JsonValue::Object(mut data) = serde_json::from_str::<JsonValue>(raw).ok()? else {
         return None;
     };
     data.entry("path".to_string())
@@ -370,9 +667,9 @@ pub(super) fn read_verify_receipt(run_dir: &Path) -> Option<JsonMap<String, Json
     Some(data)
 }
 
-pub(super) fn collect_verify_receipts(
-    target: &Path,
-) -> Result<Vec<JsonMap<String, JsonValue>>, String> {
+type ReceiptEntry = (PathBuf, JsonMap<String, JsonValue>);
+
+fn collect_verify_receipt_entries(target: &Path) -> Result<Vec<ReceiptEntry>, String> {
     let root = verify_runs_root(target);
     match fs::symlink_metadata(&root) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -395,21 +692,27 @@ pub(super) fn collect_verify_receipts(
         }
         let path = entry.path();
         if let Some(receipt) = read_verify_receipt(&path) {
-            valid.push(receipt);
+            valid.push((path, receipt));
         }
     }
-    valid.sort_by_cached_key(|a| std::cmp::Reverse(receipt_sort_key(a)));
+    valid.sort_by_cached_key(|(_, a)| std::cmp::Reverse(receipt_sort_key(a)));
     Ok(valid)
 }
 
-fn resolve_verify_receipt(
+pub(super) fn collect_verify_receipts(
     target: &Path,
-    run_id: &str,
-) -> Result<JsonMap<String, JsonValue>, (u8, String)> {
+) -> Result<Vec<JsonMap<String, JsonValue>>, String> {
+    Ok(collect_verify_receipt_entries(target)?
+        .into_iter()
+        .map(|(_, receipt)| receipt)
+        .collect())
+}
+
+fn resolve_verify_receipt(target: &Path, run_id: &str) -> Result<ReceiptEntry, (u8, String)> {
     if run_id.is_empty() {
         return Err((2, "verification run id cannot be empty".to_string()));
     }
-    let mut receipts = collect_verify_receipts(target).map_err(|err| (1, err))?;
+    let mut receipts = collect_verify_receipt_entries(target).map_err(|err| (1, err))?;
     if run_id == "latest" {
         return if receipts.is_empty() {
             Err((1, "verification run not found: latest".to_string()))
@@ -417,9 +720,9 @@ fn resolve_verify_receipt(
             Ok(receipts.remove(0))
         };
     }
-    let mut matches: Vec<JsonMap<String, JsonValue>> = receipts
+    let mut matches: Vec<(PathBuf, JsonMap<String, JsonValue>)> = receipts
         .into_iter()
-        .filter(|run| receipt_run_id_str(run).starts_with(run_id))
+        .filter(|(_, run)| receipt_run_id_str(run).starts_with(run_id))
         .collect();
     match matches.len() {
         0 => Err((1, format!("verification run not found: {run_id}"))),
@@ -490,10 +793,11 @@ fn run_show(args: &WorkVerifyShowArgs) -> CommandOutcome {
         }
     };
 
-    let run = match resolve_verify_receipt(&resolved, &args.run_id) {
-        Ok(run) => run,
+    let (run_dir, mut run) = match resolve_verify_receipt(&resolved, &args.run_id) {
+        Ok(found) => found,
         Err((code, msg)) => return CommandOutcome::err(code, format!("error: {msg}")),
     };
+    hydrate_changed_lines_detail(&run_dir, &mut run);
 
     if args.json {
         return CommandOutcome::ok(json_pretty(&JsonValue::Object(run)));
@@ -537,6 +841,34 @@ fn run_show(args: &WorkVerifyShowArgs) -> CommandOutcome {
                         short_text(&py_str(stderr_summary), VERIFY_SHOW_SUMMARY_LIMIT)
                     ));
                 }
+            }
+        }
+    }
+    if let Some(cl) = run.get("changed_lines").and_then(JsonValue::as_object) {
+        let cl_status = py_field(cl, "status");
+        let cl_mode = py_field(cl, "mode");
+        let cl_threshold = py_field(cl, "threshold_bps");
+        let (covered, executable) = cl
+            .get("gated")
+            .and_then(JsonValue::as_object)
+            .map(|g| {
+                (
+                    py_field(g, "covered_lines"),
+                    py_field(g, "executable_lines"),
+                )
+            })
+            .unwrap_or_else(|| ("0".to_string(), "0".to_string()));
+        lines.push(format!(
+            "changed_lines: {cl_status} (mode={cl_mode}, covered={covered}/{executable}, threshold_bps={cl_threshold})"
+        ));
+        if let Some(detail) = cl.get("detail").and_then(JsonValue::as_object) {
+            let storage = py_field(detail, "storage");
+            if let Some(err) = detail.get("error").and_then(JsonValue::as_str) {
+                lines.push(format!("changed_lines detail: {storage} ({err})"));
+            } else if let Some(path) = detail.get("path").and_then(JsonValue::as_str) {
+                lines.push(format!("changed_lines detail: {storage} ({path})"));
+            } else {
+                lines.push(format!("changed_lines detail: {storage}"));
             }
         }
     }
