@@ -594,14 +594,14 @@ pub(crate) fn run_cloud_launch(args: &CloudLaunchArgs) -> CommandOutcome {
         let resp = curl_json_request("POST", &endpoint, Some(&api_key), None, Some(&req_body));
         let (http_code, body) = match resp {
             Ok(pair) => pair,
-            Err(reason) => {
+            Err(_) => {
                 return emit_launch_outcome(
                     json!({
                         "ok": false,
                         "provider": "devin-cloud",
                         "label": label,
                         "prompt_hash": prompt_hash,
-                        "reason": reason,
+                        "reason": "transport-failure",
                         "task_id": Value::Null,
                         "run_id": Value::Null,
                         "session_url": Value::Null,
