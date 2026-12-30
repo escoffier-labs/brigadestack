@@ -2,6 +2,11 @@
 //!
 //! Mirrors `src/brigade/cli/security.py` and `src/brigade/security_cmd/`.
 
+#[path = "security/authority.rs"]
+mod authority;
+#[path = "security/misp.rs"]
+mod misp;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1470,23 +1475,23 @@ fn cmd_enrich(args: &SecurityEnrichArgs) -> CommandOutcome {
             return CommandOutcome::err(EXIT_USAGE, format!("error: invalid security config: {e}"));
         }
     };
-    let configured_provider = loaded
+    let mut enrichment_config = loaded
         .as_ref()
-        .and_then(|c| c.enrichment.provider.as_deref());
-    let Some(provider) = args
+        .map(|c| c.enrichment.clone())
+        .unwrap_or_default();
+    let configured_provider = enrichment_config.provider.as_deref();
+    let Some(provider_owned) = args
         .provider
-        .map(EnrichmentProvider::as_str)
-        .or(configured_provider)
+        .map(|p| p.as_str().to_string())
+        .or_else(|| configured_provider.map(String::from))
     else {
         return CommandOutcome::err(
             EXIT_USAGE,
             "error: security enrichment provider is not configured; run `brigade security init` or pass `--provider local`",
         );
     };
-
-    if provider == "misp" {
-        return CommandOutcome::not_ported("security enrich --provider misp");
-    }
+    let provider = provider_owned.as_str();
+    enrichment_config.provider = Some(provider_owned.clone());
 
     let bundle_dir = match resolve_bundle_dir_safe(&target, args.output_dir.as_deref()) {
         Ok(d) => d,
@@ -1505,33 +1510,40 @@ fn cmd_enrich(args: &SecurityEnrichArgs) -> CommandOutcome {
     };
 
     let indicators = extract_enrichment_indicators(&report);
-    let results: Vec<Value> = indicators
-        .iter()
-        .map(|ind| {
-            let source_fps: Vec<String> = ind["sources"]
-                .as_array()
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|s| {
-                            s.get("fingerprint")
-                                .and_then(Value::as_str)
-                                .map(String::from)
-                        })
-                        .collect()
+    let results: Vec<Value> = if provider == "misp" {
+        match misp::misp_enrich(&target, &enrichment_config, &indicators) {
+            Ok(r) => r,
+            Err(e) => return CommandOutcome::err(EXIT_USAGE, format!("error: {e}")),
+        }
+    } else {
+        indicators
+            .iter()
+            .map(|ind| {
+                let source_fps: Vec<String> = ind["sources"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|s| {
+                                s.get("fingerprint")
+                                    .and_then(Value::as_str)
+                                    .map(String::from)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                json!({
+                    "provider": "local",
+                    "type": ind["type"].clone(),
+                    "value": ind["value"].clone(),
+                    "status": "observed",
+                    "match_count": 0,
+                    "cache_hit": false,
+                    "summary": "Observed in the local security report; no external lookup was performed.",
+                    "source_fingerprints": source_fps,
                 })
-                .unwrap_or_default();
-            json!({
-                "provider": "local",
-                "type": ind["type"].clone(),
-                "value": ind["value"].clone(),
-                "status": "observed",
-                "match_count": 0,
-                "cache_hit": false,
-                "summary": "Observed in the local security report; no external lookup was performed.",
-                "source_fingerprints": source_fps,
             })
-        })
-        .collect();
+            .collect()
+    };
 
     let hit_count = results
         .iter()
@@ -1545,7 +1557,7 @@ fn cmd_enrich(args: &SecurityEnrichArgs) -> CommandOutcome {
     let payload = json!({
         "target": target.display().to_string(),
         "report": report_path.display().to_string(),
-        "provider": "local",
+        "provider": provider,
         "generated_at": utc_now_iso_z(),
         "indicator_count": indicators.len(),
         "result_count": results.len(),
@@ -1577,7 +1589,7 @@ fn cmd_enrich(args: &SecurityEnrichArgs) -> CommandOutcome {
             }
         };
         let block = format!(
-            "{ENRICHMENT_MARKDOWN_START}\n## Enrichment\n\n- provider: `local`\n- generated_at: `{}`\n- indicators: `{}`\n- hits: `{}`\n- errors: `{}`\n- details: `security-enrichment.md`\n{ENRICHMENT_MARKDOWN_END}\n",
+            "{ENRICHMENT_MARKDOWN_START}\n## Enrichment\n\n- provider: `{provider}`\n- generated_at: `{}`\n- indicators: `{}`\n- hits: `{}`\n- errors: `{}`\n- details: `security-enrichment.md`\n{ENRICHMENT_MARKDOWN_END}\n",
             payload["generated_at"].as_str().unwrap_or(""),
             payload["indicator_count"].as_u64().unwrap_or(0),
             hit_count,
@@ -1614,7 +1626,7 @@ fn cmd_enrich(args: &SecurityEnrichArgs) -> CommandOutcome {
     CommandOutcome {
         exit_code,
         stdout: Some(format!(
-            "security enrich: {}\nprovider: local\nreport: {}\nartifacts: {}\nindicators: {}\nhits: {hit_count}\nerrors: {error_count}",
+            "security enrich: {}\nprovider: {provider}\nreport: {}\nartifacts: {}\nindicators: {}\nhits: {hit_count}\nerrors: {error_count}",
             target.display(),
             report_path.display(),
             bundle_dir.display(),
@@ -2029,14 +2041,5 @@ fn cmd_scan(args: &SecurityScanArgs) -> CommandOutcome {
 }
 
 fn cmd_authority_downgrade(args: &SecurityAuthorityDowngradeArgs) -> CommandOutcome {
-    if let Err(e) = require_dir_target(&args.target) {
-        return e;
-    }
-    if !args.confirm {
-        return CommandOutcome::err(
-            EXIT_USAGE,
-            "error: `brigade security authority downgrade` requires --confirm",
-        );
-    }
-    CommandOutcome::not_ported("security authority downgrade")
+    authority::run_authority_downgrade(&args.target, args.confirm)
 }

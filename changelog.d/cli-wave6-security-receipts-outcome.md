@@ -1,0 +1,4 @@
+- Ported `brigade security enrich --provider misp` (bounded timeout/size HTTP/HTTPS lookup, cache reuse, API-key redaction) and `brigade security authority downgrade --confirm` (HMAC authority-store verification, unwrap, marker/config cleanup, audit log).
+- Ported `brigade receipts verify --strict-approvals` (journal + DSSE SSHSIG approval and SoD verification) and `brigade receipts export evidence --fleet` (`.brigade/repos.toml` fleet aggregation, status precedence, and per-repo cursor advancement).
+- Ported remaining `brigade outcome` subcommands: `record`, `explain`, `rank`, `reconcile`, `ratchet`, `rebuild-status`, `repair`, `fork`, `diff`, `backfill scorecard`, `ledger`, and `instruction-staleness`.
+- Ported `brigade code export --json` (`brigade.code-graph-export.v1`) and `brigade evidence` wrappers (`crawl plan`, `export plan`, `controls`, `memory audit`), and exposed Evidence Wave 5 engine passthrough commands `sources`, `scans`, and `diff`.

@@ -24,6 +24,9 @@ use crate::commands::{expand_user, json_pretty, not_ported_subcommand};
 use crate::hooks::install::write_text_atomic;
 use crate::{CommandOutcome, VERSION};
 
+mod approvals;
+mod fleet_export;
+
 // Frozen persisted/wire schema and cursor contract identifiers matching
 // `src/brigade/receipts_cmd.py` (see docs/phase-engine-rename.md).
 pub const EVIDENCE_ADAPTER_SCHEMA: &str = "miseledger.adapter.v1";
@@ -1128,15 +1131,15 @@ fn run_verify(args: &ReceiptsVerifyArgs) -> CommandOutcome {
         }
         return verify_commit_trailer(commit_sha, &resolved);
     }
-    if args.strict_approvals {
-        return CommandOutcome::not_ported("receipts verify --strict-approvals");
-    }
     let resolved = resolve(&expand_user(&args.target));
     if !resolved.is_dir() {
         return CommandOutcome::err(
             2,
             format!("error: --target is not a directory: {}", resolved.display()),
         );
+    }
+    if args.strict_approvals {
+        return approvals::run_verify_with_approvals(&resolved, args.json, true);
     }
 
     let report = verify_payload(&resolved);
@@ -2006,7 +2009,7 @@ fn run_export_evidence(args: &ReceiptsExportEvidenceArgs) -> CommandOutcome {
                 "error: --fleet requires --out to name a file unless --import is set",
             );
         }
-        return CommandOutcome::not_ported("receipts export evidence --fleet");
+        return fleet_export::run_export_evidence_fleet(&target, args);
     }
     if args.json && args.out == "-" {
         return CommandOutcome::err(2, "error: --json requires --out to name a file");

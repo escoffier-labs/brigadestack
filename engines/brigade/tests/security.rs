@@ -205,7 +205,7 @@ fn scan_bundle_review_findings_show_sarif_diff_enrich_suppress_and_closeout() {
     assert!(ev["indicators"].is_array());
     assert!(ev["results"].is_array());
 
-    // Enrich --provider misp is explicitly not ported (exit 3)
+    // Enrich --provider misp without configured misp_url fails closed (exit 2)
     let enrich_misp = f.sec(&[
         "enrich",
         "--output-dir",
@@ -213,7 +213,7 @@ fn scan_bundle_review_findings_show_sarif_diff_enrich_suppress_and_closeout() {
         "--provider",
         "misp",
     ]);
-    assert_eq!(enrich_misp.status.code(), Some(3));
+    assert_eq!(enrich_misp.status.code(), Some(2));
 
     // Closeout fails without --accept-risk when threshold exceeded; succeeds with --accept-risk + --reason
     let co_fail = f.sec(&["closeout", "--output-dir", bundle1.to_str().unwrap()]);
@@ -315,11 +315,11 @@ fn template_audit_authority_downgrade_and_invalid_targets() {
     assert_eq!(tv["finding_count"], 1);
     assert_eq!(tv["status"], "findings");
 
-    // Authority downgrade requires --confirm (exit 2 without, exit 3 with)
+    // Authority downgrade requires --confirm (exit 2 without; exit 0 idempotent no-op when unsigned)
     let auth_no_confirm = f.sec(&["authority", "downgrade"]);
     assert_eq!(auth_no_confirm.status.code(), Some(2));
     let auth_confirm = f.sec(&["authority", "downgrade", "--confirm"]);
-    assert_eq!(auth_confirm.status.code(), Some(3));
+    assert_eq!(auth_confirm.status.code(), Some(0));
 
     // Non-existent target exits 2
     let missing = f.target.join("does-not-exist");
