@@ -6,6 +6,7 @@ use std::process::Command;
 
 mod alias;
 mod api_probe;
+mod hint;
 mod legacy;
 pub(crate) mod process;
 mod redact;
@@ -341,6 +342,21 @@ fn engine_doctor(binary: &Path, target: &Path, db: &Path) -> JsonValue {
     json_probe(command)
 }
 
+/// The command that builds the index the doctor checked, runnable from any directory.
+fn sync_hint(binary: Option<&Path>, target: &Path, db: &Path) -> String {
+    let mut argv = match binary {
+        Some(path) => vec![path.display().to_string()],
+        None => vec!["brigade".to_string(), "code".to_string()],
+    };
+    argv.extend([
+        "sync".to_string(),
+        target.display().to_string(),
+        "--db".to_string(),
+        db.display().to_string(),
+    ]);
+    hint::shell_command(&argv)
+}
+
 fn status_payload(target_raw: &Path) -> JsonValue {
     let target = resolve_target_dir(target_raw);
     // The doctor runs in another directory, so a relative override must be anchored first.
@@ -406,11 +422,11 @@ fn status_payload(target_raw: &Path) -> JsonValue {
                 (
                     "unwired".to_string(),
                     format!(
-                        "{} installed; run `{} sync` to build {}",
+                        "{} installed; run `{}` to build {}",
                         bin.file_name()
                             .and_then(|n| n.to_str())
                             .unwrap_or(CODE_GRAPH_BIN_NAME),
-                        bin.display(),
+                        sync_hint(Some(bin), &target, &db),
                         db.display()
                     ),
                 )
@@ -471,13 +487,9 @@ fn status_payload(target_raw: &Path) -> JsonValue {
             overall.as_str(),
             "fail" | "unwired" | "incomplete" | "timeout"
         ) {
-            let sync_cmd = code_graph_bin
-                .as_ref()
-                .map(|p| format!("{} sync", p.display()))
-                .unwrap_or_else(|| "brigade code sync".to_string());
             next_commands = vec![
                 "brigade search sync plan".to_string(),
-                sync_cmd,
+                sync_hint(code_graph_bin.as_deref(), &target, &db),
                 "brigade search doctor".to_string(),
             ];
         } else if code_graph_bin.is_none() {

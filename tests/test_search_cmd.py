@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -129,9 +130,10 @@ def test_search_status_with_only_the_canonical_executable_names_it(monkeypatch, 
     # shutil.which on Windows may return the PATHEXT spelling (".EXE"), so compare case-normalized paths.
     assert row["installed"] is True and os.path.normcase(resolved) == os.path.normcase(str(exe))
     assert payload["health"] == "unwired"
-    assert f"run `{resolved} sync`" in payload["summary"]
-    assert f"`{search_cmd.LEGACY_CODE_GRAPH_TOOL} sync`" not in payload["summary"]
-    assert f"{resolved} sync" in payload["next_commands"]
+    hint = search_cmd._sync_hint(resolved, tmp_path.resolve(), Path(row["db_path"]))
+    assert f"run `{hint}`" in payload["summary"]
+    assert f"`{search_cmd.LEGACY_CODE_GRAPH_TOOL} sync" not in payload["summary"]
+    assert hint in payload["next_commands"]
 
 
 @pytest.mark.parametrize("override", [None, os.path.join("custom", "index.db")])
@@ -174,3 +176,60 @@ def test_search_checks_the_target_from_another_directory(
     db = payload["tools"][search_cmd.CODE_GRAPH_TOOL]["db_path"]
     assert db == str(repo / index)
     assert calls == [([str(parent / relative), "doctor", "--json", "--db", db], repo)] * 2
+
+
+@pytest.mark.skipif(os.name == "nt", reason="runs the hint in a POSIX shell")
+@pytest.mark.parametrize("override", [None, "custom dir/index.db", "absolute"])
+@pytest.mark.parametrize("state", [None, "stale"])
+def test_search_sync_hint_repairs_the_target_from_another_directory(monkeypatch, tmp_path, override, state):
+    caller = tmp_path.resolve() / "caller's $HOME dir"
+    repo = caller / "my repo"
+    repo.mkdir(parents=True)
+    (caller / "source").write_text("caller\n")
+    (repo / "source").write_text("target\n")
+    if override == "absolute":
+        override = str(repo / "custom dir" / "index.db")
+    db = repo / (override or search_cmd.engine_paths.CODE_GRAPH_DB)
+    db.parent.mkdir(parents=True)
+    if state is not None:
+        db.write_text(state)
+    engine = caller / "bin" / search_cmd.CODE_GRAPH_TOOL
+    engine.parent.mkdir()
+    # Like the engine, `sync` indexes the root it is given into the database it is given.
+    engine.write_text(
+        '#!/bin/sh\ncase "$1" in\n'
+        """doctor) read -r state < "$4" && [ "$state" = target ] ;;\n"""
+        'sync) root=${2:-.}; [ "$3" = --db ] && db=$4; read -r seen < "$root/source"\n'
+        '  printf "%s\\n" "$seen" > "${db:-$BRIGADE_CODE_GRAPH_DB}" ;;\n'
+        "esac\n"
+    )
+    engine.chmod(0o755)
+    monkeypatch.chdir(caller)
+    monkeypatch.setattr(search_cmd.proc, "which", lambda cmd: None)
+    monkeypatch.setenv("BRIGADE_CODE_GRAPH_BIN", os.path.join("bin", engine.name))
+    if override is None:
+        monkeypatch.delenv("BRIGADE_CODE_GRAPH_DB", raising=False)
+    else:
+        monkeypatch.setenv("BRIGADE_CODE_GRAPH_DB", override)
+
+    payload = search_cmd.status_payload(Path("my repo"))
+    assert payload["health"] == ("fail" if state else "unwired")
+    hint = payload["next_commands"][1]
+    if state is None:
+        assert f"run `{hint}`" in payload["summary"]
+    subprocess.run(["/bin/sh", "-c", hint], check=True)
+
+    assert db.read_text() == "target\n"
+    assert search_cmd.status_payload(Path("my repo"))["health"] == "ok"
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        (["C:\\bin\\engine.exe", "sync", "C:\\RUNNER~1\\repo"], "C:\\bin\\engine.exe sync C:\\RUNNER~1\\repo"),
+        (["C:\\a b\\engine.exe", "sync", "C:\\it's\\$x"], "& 'C:\\a b\\engine.exe' sync 'C:\\it''s\\$x'"),
+        (["engine", "a\u2019b"], "engine 'a\u2019\u2019b'"),
+    ],
+)
+def test_search_sync_hint_quotes_for_powershell(argv, expected):
+    assert search_cmd._powershell_command(argv) == expected

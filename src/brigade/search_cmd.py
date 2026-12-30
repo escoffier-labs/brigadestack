@@ -10,6 +10,8 @@ fail-open when optional search tools are absent.
 from __future__ import annotations
 
 import os
+import re
+import shlex
 from pathlib import Path
 from typing import Any
 
@@ -65,6 +67,25 @@ def _resolve_engine() -> str | None:
     return os.path.abspath(binary) if binary and not Path(binary).root else binary
 
 
+def _powershell_command(argv: list[str]) -> str:
+    # PowerShell also ends a single-quoted string at a curly quote.
+    parts = [
+        part
+        if re.fullmatch(r"[A-Za-z0-9_+=:./\\~-]+", part)
+        else "'" + re.sub("(['\u2018-\u201b])", r"\1\1", part) + "'"
+        for part in argv
+    ]
+    command = " ".join(parts)
+    # PowerShell prints a quoted string instead of running it, unless `&` calls it.
+    return f"& {command}" if command.startswith("'") else command
+
+
+def _sync_hint(binary: str | None, target: Path, db: Path) -> str:
+    """The command that builds the index the doctor checked, runnable from any directory."""
+    argv = [*([binary] if binary else ["brigade", "code"]), "sync", str(target), "--db", str(db)]
+    return _powershell_command(argv) if os.name == "nt" else shlex.join(argv)
+
+
 def status_payload(target: Path) -> dict[str, Any]:
     target = target.expanduser().resolve()
     graphtrail_bin = _resolve_engine()
@@ -76,6 +97,7 @@ def status_payload(target: Path) -> dict[str, Any]:
     except ValueError as exc:
         db, db_error = engine_paths.code_graph_db_paths(target)[0], str(exc)
     db_present = db_error is None and db.is_file()
+    sync_hint = _sync_hint(graphtrail_bin, target, db)
 
     code_graph_row: dict[str, Any] = {
         "installed": graphtrail_bin is not None,
@@ -134,9 +156,7 @@ def status_payload(target: Path) -> dict[str, Any]:
     if graphtrail_bin:
         if not db_present:
             graph_health = "unwired"
-            graph_summary = (
-                db_error or f"{Path(graphtrail_bin).name} installed; run `{graphtrail_bin} sync` to build {db}"
-            )
+            graph_summary = db_error or f"{Path(graphtrail_bin).name} installed; run `{sync_hint}` to build {db}"
             graph_doctor = _engine_doctor(graphtrail_bin, target, db)
         else:
             graph_doctor = _engine_doctor(graphtrail_bin, target, db)
@@ -205,7 +225,7 @@ def status_payload(target: Path) -> dict[str, Any]:
     if overall in ("fail", "unwired", "incomplete", "timeout"):
         payload["next_commands"] = [
             "brigade search sync plan",
-            f"{graphtrail_bin or 'brigade code'} sync",
+            sync_hint,
             "brigade search doctor",
         ]
     elif not graphtrail_bin:

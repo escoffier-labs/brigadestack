@@ -234,6 +234,73 @@ fn search_checks_the_target_from_another_directory() {
     }
 }
 
+/// Running the printed hint from the caller's directory must repair the target.
+#[test]
+fn search_sync_hint_repairs_the_target_from_another_directory() {
+    for override_kind in ["default", "relative", "absolute"] {
+        for state in [None, Some("stale\n")] {
+            let fixture = Fixture::new();
+            let caller = fixture.repo().join("caller's $HOME dir");
+            let target = caller.join("my repo");
+            let index = match override_kind {
+                "default" => ".brigade/code-graph/code-graph.db",
+                _ => "custom dir/index.db",
+            };
+            let db = target.join(index);
+            std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+            std::fs::create_dir(caller.join("bin")).unwrap();
+            std::fs::write(caller.join("source"), "caller\n").unwrap();
+            std::fs::write(target.join("source"), "target\n").unwrap();
+            if let Some(state) = state {
+                std::fs::write(&db, state).unwrap();
+            }
+            // Like the engine, `sync` indexes the root it is given into the database it is given.
+            let engine = fixture.stub(
+                CANONICAL,
+                concat!(
+                    "case \"$1\" in\n",
+                    "doctor) read -r state < \"$4\" && [ \"$state\" = target ] ;;\n",
+                    "sync) root=${2:-.}; [ \"$3\" = --db ] && db=$4; read -r seen < \"$root/source\"\n",
+                    "  printf '%s\\n' \"$seen\" > \"${db:-$BRIGADE_CODE_GRAPH_DB}\" ;;\n",
+                    "esac",
+                ),
+            );
+            std::fs::rename(engine, caller.join("bin").join(CANONICAL)).unwrap();
+
+            let status = || {
+                let mut command =
+                    fixture.command(&["search", "status", "--target", "my repo", "--json"]);
+                command
+                    .current_dir(&caller)
+                    .env("BRIGADE_CODE_GRAPH_BIN", format!("bin/{CANONICAL}"));
+                match override_kind {
+                    "relative" => command.env("BRIGADE_CODE_GRAPH_DB", index),
+                    "absolute" => command.env("BRIGADE_CODE_GRAPH_DB", &db),
+                    _ => &mut command,
+                };
+                payload(&command.output().unwrap())
+            };
+            let shown = status();
+            let expected = if state.is_some() { "fail" } else { "unwired" };
+            assert_eq!(shown["health"], expected, "{override_kind}");
+            let hint = shown["next_commands"][1].as_str().unwrap();
+            if state.is_none() {
+                let summary = shown["summary"].as_str().unwrap();
+                assert!(summary.contains(&format!("run `{hint}`")), "{summary}");
+            }
+            let ran = Command::new("/bin/sh")
+                .args(["-c", hint])
+                .current_dir(&caller)
+                .env("BRIGADE_CODE_GRAPH_DB", &db)
+                .status()
+                .unwrap();
+            assert!(ran.success(), "{hint}");
+            assert_eq!(std::fs::read_to_string(&db).unwrap(), "target\n");
+            assert_eq!(status()["health"], "ok");
+        }
+    }
+}
+
 #[test]
 fn search_doctor_health_sets_the_exit_code() {
     let fixture = Fixture::new();
