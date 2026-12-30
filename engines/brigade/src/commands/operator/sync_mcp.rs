@@ -797,9 +797,21 @@ fn load_state(target: &Path) -> Value {
 
 fn save_state(target: &Path, state: &Value) -> Result<(), String> {
     let path = state_path(target);
+    if !path_confined_no_symlinks(target, &path) {
+        return Err(format!(
+            "refusing to write MCP state outside workspace via symlink: {}",
+            path.display()
+        ));
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
+    }
+    if !path_confined_no_symlinks(target, &path) {
+        return Err(format!(
+            "refusing to write MCP state outside workspace via symlink: {}",
+            path.display()
+        ));
     }
     std::fs::write(&path, format!("{}\n", json_pretty(state)))
         .map_err(|err| format!("failed to write {}: {err}", path.display()))
