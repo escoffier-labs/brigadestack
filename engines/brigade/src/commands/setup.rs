@@ -1013,6 +1013,30 @@ pub fn run_setup_with(
             None => manifest::platform_key(None, None)?,
         };
 
+        let _setup_lock = if args.dry_run {
+            None
+        } else {
+            let lock_path = PathBuf::from(&roots.data_root)
+                .join("brigade")
+                .join("setup.lock");
+            if let Some(parent) = lock_path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+            }
+            Some(
+                brigade_memory::fsio::FileLock::acquire(
+                    &lock_path,
+                    std::time::Duration::from_secs(30),
+                )
+                .map_err(|e| {
+                    format!(
+                        "another brigade setup or rollback owns lock {}: {e}",
+                        lock_path.display()
+                    )
+                })?,
+            )
+        };
+
         if args.rollback {
             run_rollback(&roots, &platform, smoke_runner)?;
             return Ok(None);
