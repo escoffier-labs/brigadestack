@@ -351,7 +351,7 @@ fn repository_root(workspace: &Path) -> PathBuf {
         if dir.join(".git").exists() {
             return dir.to_path_buf();
         }
-        if dir.join(".brigade").is_dir() {
+        if dir.join(".brigade").join("config.json").is_file() {
             return dir.to_path_buf();
         }
         cur = dir.parent();
