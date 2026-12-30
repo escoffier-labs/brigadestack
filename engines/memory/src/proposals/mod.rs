@@ -832,10 +832,6 @@ fn compose_v1(
     let link_re = Regex::new(r"\]\(([^)#\s]+)(#[^)\s]*)?(\s[^)]*)?\)").expect("static regex");
     let wiki_re = Regex::new(r"\[\[([^\]|#]+)(?:[|#][^\]]*)?\]\]").expect("static regex");
     let index_set: BTreeSet<&str> = care.index_paths.iter().map(String::as_str).collect();
-    let other_stem = Path::new(&other)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("");
     for (_card_abs, card_rel) in crate::care::scan::card_paths(target, care) {
         if card_rel == survivor || card_rel == other || index_set.contains(card_rel.as_str()) {
             continue;
@@ -853,15 +849,71 @@ fn compose_v1(
             .map(ToString::to_string)
             .collect();
         let rel_to_other = posix_relpath(&card_parts, &other_parts);
-        let has_md_link = link_re.captures_iter(&card_text).any(|caps| {
+        let mut prose = String::with_capacity(card_text.len());
+        let mut in_fence: Option<(char, usize)> = None;
+        for line in card_text.lines() {
+            let trimmed = line.trim_start();
+            if let Some((ch, len)) = in_fence {
+                let count = trimmed.chars().take_while(|&c| c == ch).count();
+                if count >= len && trimmed[count..].trim().is_empty() {
+                    in_fence = None;
+                }
+                continue;
+            }
+            if let Some(first) = trimmed.chars().next().filter(|&c| c == '`' || c == '~') {
+                let count = trimmed.chars().take_while(|&c| c == first).count();
+                if count >= 3 {
+                    in_fence = Some((first, count));
+                    continue;
+                }
+            }
+            // Strip inline backtick code spans before scanning for links.
+            let bytes = line.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'`' {
+                    let start = i;
+                    while i < bytes.len() && bytes[i] == b'`' {
+                        i += 1;
+                    }
+                    let tick_len = i - start;
+                    let mut j = i;
+                    let mut closed = false;
+                    while j < bytes.len() {
+                        if bytes[j] == b'`' {
+                            let c_start = j;
+                            while j < bytes.len() && bytes[j] == b'`' {
+                                j += 1;
+                            }
+                            if j - c_start == tick_len {
+                                i = j;
+                                closed = true;
+                                break;
+                            }
+                        } else {
+                            j += 1;
+                        }
+                    }
+                    if !closed {
+                        prose.push_str(&line[start..i]);
+                    }
+                } else {
+                    let next = line[i..].find('`').map(|p| i + p).unwrap_or(bytes.len());
+                    prose.push_str(&line[i..next]);
+                    i = next;
+                }
+            }
+            prose.push('\n');
+        }
+        let has_md_link = link_re.captures_iter(&prose).any(|caps| {
             let dest = caps[1].trim_matches(|c| c == '<' || c == '>');
             dest == rel_to_other || dest == other
         });
-        let has_wiki_link = wiki_re.captures_iter(&card_text).any(|caps| {
+        // Stem-only wiki links ([[stem]]) keep resolving via the survivor's inherited
+        // alias; only explicit path-based wiki links to the deleted file break.
+        let has_wiki_link = wiki_re.captures_iter(&prose).any(|caps| {
             let target_ref = caps[1].trim();
-            target_ref == other
-                || target_ref == rel_to_other
-                || (!other_stem.is_empty() && target_ref == other_stem)
+            target_ref == other || target_ref == rel_to_other
         });
         if has_md_link || has_wiki_link {
             return Err(ProposalError::input(format!(
