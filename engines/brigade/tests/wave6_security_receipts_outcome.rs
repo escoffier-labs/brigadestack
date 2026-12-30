@@ -818,7 +818,15 @@ esac
         ],
         &[],
     );
-    assert_eq!(ctrl.status.code(), Some(3));
+    assert_eq!(
+        ctrl.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        stdout(&ctrl),
+        stderr(&ctrl)
+    );
+    let ctrlv: Value = serde_json::from_str(&stdout(&ctrl)).unwrap();
+    assert_eq!(ctrlv["schema"], "brigade.evidence_controls.v2");
 
     // Memory audit detects duplicate card IDs.
     let cards_dir = target.join("memory/cards");
