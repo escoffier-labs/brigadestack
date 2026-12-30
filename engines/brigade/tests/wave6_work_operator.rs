@@ -758,14 +758,17 @@ fn checkup_and_doctor_scan_verify_runs_and_enforce_strict_eligibility() {
         ],
     );
     let outcome_after_json: Value = serde_json::from_str(&stdout(&outcome_after)).unwrap();
-    assert_eq!(
-        outcome_after_json["surfaces"][0]["details"]["verify_run_count"],
-        2
-    );
-    assert_eq!(
-        outcome_after_json["surfaces"][0]["details"]["eligible_receipt_count"],
-        1
-    );
+    let outcome_details = &outcome_after_json["surfaces"][0]["details"];
+    assert_eq!(outcome_details["verify_run_count"], 2);
+    assert_eq!(outcome_details["eligible_receipt_count"], 1);
+    let window = &outcome_details["latest_receipt_window"];
+    assert_eq!(window["limit"], 50);
+    assert_eq!(window["count"], 2);
+    assert_eq!(window["eligible"], 1);
+    assert_eq!(window["ineligible"], 1);
+    assert_eq!(window["sort"], "started_at,run_id,receipt_path descending");
+    assert!(window.get("eligible_count").is_none());
+    assert!(window.get("ineligible_count").is_none());
 
     let doc_ok = run_brigade(home.path(), &["doctor", "--target", t, "--json"]);
     let doc_ok_json: Value = serde_json::from_str(&stdout(&doc_ok)).unwrap();

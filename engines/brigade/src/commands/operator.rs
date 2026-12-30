@@ -2346,8 +2346,8 @@ fn outcome_status_json(target: &Path) -> Value {
     } else {
         0.0
     };
-    const RECENT_WINDOW_SIZE: usize = 20;
-    let window = &eligibility[..total_receipts.min(RECENT_WINDOW_SIZE)];
+    const LATEST_RECEIPT_WINDOW: usize = 50;
+    let window = &eligibility[..total_receipts.min(LATEST_RECEIPT_WINDOW)];
     let window_count = window.len();
     let window_eligible = window.iter().filter(|&&e| e).count();
     let window_ineligible = window_count.saturating_sub(window_eligible);
@@ -2357,11 +2357,13 @@ fn outcome_status_json(target: &Path) -> Value {
         0.0
     };
     let latest_receipt_window = json!({
+        "limit": LATEST_RECEIPT_WINDOW,
         "count": window_count,
-        "eligible_count": window_eligible,
-        "ineligible_count": window_ineligible,
+        "eligible": window_eligible,
+        "ineligible": window_ineligible,
         "ineligibility_rate": window_rate,
         "leading_ineligibility_reason": if window_ineligible > 0 { json!("ineligible") } else { Value::Null },
+        "sort": "started_at,run_id,receipt_path descending",
     });
 
     let mut issues: Vec<Value> = Vec::new();

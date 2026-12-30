@@ -92,6 +92,23 @@ fn non_empty_str<'a>(
         .filter(|s| !s.is_empty())
 }
 
+/// Mirror Python `claude_hooks.producer_session._session_key`: reduce
+/// `claude-hook:<16-lowercase-hex>` to its bare 16-hex fingerprint so producer
+/// and verifier session IDs compare equal regardless of prefix spelling.
+fn session_key(session_id: &str) -> &str {
+    const HOOK_PRODUCER_PREFIX: &str = "claude-hook:";
+    if let Some(fp) = session_id.strip_prefix(HOOK_PRODUCER_PREFIX) {
+        if fp.len() == 16
+            && fp
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return fp;
+        }
+    }
+    session_id
+}
+
 /// Structural scorecard eligibility check aligned with Python `verify_trial.project_trial`.
 pub(crate) fn receipt_is_scorecard_eligible(
     receipt: &serde_json::Value,
@@ -201,7 +218,7 @@ pub(crate) fn receipt_is_scorecard_eligible(
                     .and_then(|v| non_empty_str(v, "session_id"));
                 let producer_session = non_empty_str(producer, "work_session_id");
                 match (verifier_session, producer_session) {
-                    (Some(vs), Some(ps)) if vs != ps => {}
+                    (Some(vs), Some(ps)) if session_key(vs) != session_key(ps) => {}
                     _ => return false,
                 }
             }
@@ -245,10 +262,8 @@ pub(crate) fn receipt_is_scorecard_eligible(
     if non_empty_str(manifest_binding, "payload_sha256").is_none() {
         return false;
     }
-    if let Some(verify_manifest_id) = non_empty_str(obj, "verify_manifest_id") {
-        if verify_manifest_id != manifest_id {
-            return false;
-        }
+    if non_empty_str(obj, "verify_manifest_id") != Some(manifest_id) {
+        return false;
     }
     let Some(verifier_identity) = binding
         .get("verifier_identity")
@@ -427,4 +442,79 @@ pub(super) fn task_checks(target: &Path) -> Vec<DoctorCheck> {
         }
     });
     checks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn receipt_eligibility_normalizes_claude_hook_session_ids_and_requires_verify_manifest_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let patch_bytes = b"diff --git a/a.txt b/a.txt\n";
+        std::fs::write(dir.path().join("changes.patch"), patch_bytes).unwrap();
+        let patch_sha = brigade_verify_engine::sha256_hex(patch_bytes);
+
+        let base_generated = |producer_sid: &str, verifier_sid: &str, include_manifest_id: bool| {
+            let mut obj = json!({
+                "run_id": "run-gen",
+                "status": "completed",
+                "baseline_commit": "0000000000000000000000000000000000000000",
+                "tree_fingerprint": "sha256:tree",
+                "changes_patch_sha256": patch_sha,
+                "subject_binding": {
+                    "binding_mode": "patch_backed",
+                    "patch_source": "generated",
+                    "artifact_kind": "repo",
+                    "artifact_id": "demo",
+                    "content_fingerprint": "sha256:1111",
+                    "patch_binding": {
+                        "subject_path": "a.txt",
+                        "subject_hash": "sha256:subj",
+                        "baseline_commit": "0000000000000000000000000000000000000000",
+                        "tree_fingerprint": "sha256:tree",
+                        "changes_patch_sha256": patch_sha,
+                    },
+                    "producer_binding": {
+                        "work_session_id": producer_sid,
+                        "owned_delta_sha256": "sha256:2222",
+                        "subject_clean_at_start": true,
+                    },
+                    "manifest_binding": {
+                        "manifest_id": "eval-suite",
+                        "payload_sha256": "sha256:3333",
+                    },
+                    "verifier_identity": {
+                        "verifier_id": "ver-1",
+                        "session_id": verifier_sid,
+                    },
+                },
+                "commands": [
+                    {"check_role": "effectiveness", "check_id": "chk-1", "status": "completed", "exit_code": 0}
+                ],
+                "digests": {"receipt_sha256": "sha256:4444"},
+            });
+            if include_manifest_id {
+                obj["verify_manifest_id"] = json!("eval-suite");
+            }
+            obj
+        };
+
+        // Same session via claude-hook:<16-hex> vs bare <16-hex> must be rejected.
+        assert!(!receipt_is_scorecard_eligible(
+            &base_generated("claude-hook:0123456789abcdef", "0123456789abcdef", true),
+            Some(dir.path()),
+        ));
+        // Distinct 16-hex sessions are independent and eligible.
+        assert!(receipt_is_scorecard_eligible(
+            &base_generated("claude-hook:0123456789abcdef", "fedcba9876543210", true),
+            Some(dir.path()),
+        ));
+        // Missing top-level verify_manifest_id must be rejected even when manifest_binding.manifest_id is set.
+        assert!(!receipt_is_scorecard_eligible(
+            &base_generated("claude-hook:0123456789abcdef", "fedcba9876543210", false),
+            Some(dir.path()),
+        ));
+    }
 }
