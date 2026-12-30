@@ -1091,7 +1091,7 @@ pub fn preflight_payload_with_policy(
                     l.to_ascii_lowercase().as_str(),
                     "quarantined" | "untrusted" | "rejected" | "blocked" | "revoked"
                 )
-            }) || crate::untrusted::scan_untrusted(&text).warning_count > 0
+            }) || crate::untrusted::scan_untrusted(&text).flagged
             {
                 return Err("card_trust_denied");
             }
