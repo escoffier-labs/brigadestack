@@ -467,9 +467,43 @@ pub fn apply_v2_op(
                     "merge requires exact duplicate claims",
                 ));
             }
+            let meta = parse_card_meta(&text)?;
+            let other_meta = parse_card_meta(&other_text)?;
+            let own = crate::identity::card_identity(&meta, &path);
+            let other_id = crate::identity::card_identity(&other_meta, &other);
+            let mut aliases: BTreeSet<String> = own.aliases.iter().cloned().collect();
+            aliases.insert(other_id.card_id.clone());
+            for a in &other_id.aliases {
+                aliases.insert(a.clone());
+            }
+            aliases.remove(&own.card_id);
+            let mut refs: BTreeSet<String> = evidence_refs_from_meta(&meta).into_iter().collect();
+            for r in evidence_refs_from_meta(&other_meta) {
+                refs.insert(r);
+            }
+            if aliases.len() > MAX_LIST || refs.len() > MAX_LIST {
+                return Err(ProposalError::input("merged metadata list limit exceeded"));
+            }
+            let proof_count = refs.iter().filter(|r| resolved.contains(*r)).count();
+            let mut merged_anchors = reservations(&text)?;
+            for a in reservations(&other_text)? {
+                merged_anchors.insert(a);
+            }
             let mut updates = BTreeMap::new();
-            updates.insert("status".to_string(), json!("merged"));
-            updates.insert("merged_into".to_string(), json!(other));
+            updates.insert(
+                "aliases".to_string(),
+                json!(aliases.into_iter().collect::<Vec<_>>()),
+            );
+            updates.insert(
+                "evidence".to_string(),
+                json!(refs.into_iter().collect::<Vec<_>>()),
+            );
+            updates.insert("proof_count".to_string(), json!(proof_count));
+            updates.insert(
+                "claim_anchor_ids".to_string(),
+                json!(merged_anchors.into_iter().collect::<Vec<_>>()),
+            );
+            texts.insert(other, None);
             update_metadata(&text, &updates)
         }
         _ => return Err(ProposalError::input("invalid typed op schema")),

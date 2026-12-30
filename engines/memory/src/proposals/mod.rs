@@ -4,7 +4,7 @@
 pub mod ops;
 
 use crate::care::has_symlink_component;
-use crate::care::scan::{card_paths, glob_match};
+use crate::care::scan::{card_paths, is_read_only};
 use crate::config::{self, DEFAULT_OUTPUT_PATH, MemoryCareConfig};
 use crate::fsio::{self, FileLock};
 use crate::identity::card_identity;
@@ -310,9 +310,25 @@ fn load_configuration(
     let mut care_obj = Map::new();
     care_obj.insert("card_roots".to_string(), json!(care.card_roots));
     care_obj.insert("index_paths".to_string(), json!(care.index_paths));
+    care_obj.insert("stale_after_days".to_string(), json!(care.stale_after_days));
+    care_obj.insert(
+        "created_only_fresh_days".to_string(),
+        json!(care.created_only_fresh_days),
+    );
+    care_obj.insert(
+        "expiry_warning_days".to_string(),
+        json!(care.expiry_warning_days),
+    );
+    care_obj.insert(
+        "minimum_confidence".to_string(),
+        json!(care.minimum_confidence),
+    );
+    care_obj.insert("require_evidence".to_string(), json!(care.require_evidence));
     care_obj.insert("include_paths".to_string(), json!(care.include_paths));
     care_obj.insert("exclude_paths".to_string(), json!(care.exclude_paths));
     care_obj.insert("output_path".to_string(), json!(care.output_path));
+    care_obj.insert("enabled_checks".to_string(), json!(care.enabled_checks));
+    care_obj.insert("max_card_bytes".to_string(), json!(care.max_card_bytes));
     if !care.read_only_paths.is_empty() {
         care_obj.insert("read_only_paths".to_string(), json!(care.read_only_paths));
     }
@@ -332,12 +348,10 @@ fn load_configuration(
 
 fn refuse_read_only(care: &MemoryCareConfig, paths: &[String]) -> Result<(), ProposalError> {
     for path in paths {
-        for pattern in &care.read_only_paths {
-            if glob_match(path, pattern) {
-                return Err(ProposalError::input(format!(
-                    "{path} is read-only: it matches read_only_paths pattern {pattern}"
-                )));
-            }
+        if is_read_only(care, path) {
+            return Err(ProposalError::input(format!(
+                "{path} is read-only: it matches read_only_paths"
+            )));
         }
     }
     Ok(())
@@ -543,11 +557,51 @@ fn compose_v1(
         let alias_vec: Vec<String> = aliases.iter().cloned().collect();
         surv_updates.insert("aliases".to_string(), json!(alias_vec));
     }
-    let surv_after = if surv_updates.is_empty() {
+    if relation == "merge" {
+        let mut refs: BTreeSet<String> = BTreeSet::new();
+        for meta in [&surv_meta, &other_meta] {
+            for key in ["evidence", "evidence_references", "source_evidence"] {
+                match meta.get(key) {
+                    Some(crate::frontmatter::Value::Lit(crate::frontmatter::Lit::Str(ps)))
+                        if !ps.text.trim().is_empty() =>
+                    {
+                        refs.insert(ps.text.trim().to_string());
+                    }
+                    Some(crate::frontmatter::Value::Lit(crate::frontmatter::Lit::List(arr))) => {
+                        for item in arr {
+                            if let crate::frontmatter::Lit::Str(ps) = item {
+                                if !ps.text.trim().is_empty() {
+                                    refs.insert(ps.text.trim().to_string());
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !refs.is_empty() {
+            surv_updates.insert(
+                "evidence".to_string(),
+                json!(refs.into_iter().collect::<Vec<_>>()),
+            );
+        }
+    }
+    let mut surv_after = if surv_updates.is_empty() {
         surv_text.clone()
     } else {
         update_metadata(&surv_text, &surv_updates)
     };
+    if relation == "merge" {
+        let loser_body = crate::proposals::ops::claim_body(&other_text);
+        let loser_trimmed = loser_body.trim();
+        if !loser_trimmed.is_empty() && !surv_after.contains(loser_trimmed) {
+            if !surv_after.ends_with('\n') {
+                surv_after.push('\n');
+            }
+            surv_after.push_str(&format!("\n## Merged from {other}\n\n{loser_trimmed}\n"));
+        }
+    }
 
     let mut other_updates = BTreeMap::new();
     if relation == "supersede" {
@@ -574,6 +628,28 @@ fn compose_v1(
         Some(&other_text),
         Some(&other_after),
     ));
+    if relation == "merge" {
+        for idx_rel in &care.index_paths {
+            if is_read_only(care, idx_rel) {
+                continue;
+            }
+            if let Ok(Some(idx_text)) = read_text_bounded(target, idx_rel, MAX_CARD_BYTES, true) {
+                let target_link = format!("({other})");
+                let replacement_link = format!("({survivor})");
+                if idx_text.contains(&target_link) {
+                    let rewritten = idx_text.replace(&target_link, &replacement_link);
+                    if rewritten != idx_text {
+                        mutations.push(make_change(
+                            target,
+                            idx_rel,
+                            Some(&idx_text),
+                            Some(&rewritten),
+                        ));
+                    }
+                }
+            }
+        }
+    }
 
     let sources = json!([
         {
@@ -761,6 +837,55 @@ fn compose_v2(
     let (evidence_digests, resolved) = resolve_v2_evidence(target, ops_list)?;
     for op in ops_list {
         apply_v2_op(&mut working, op, &resolved)?;
+    }
+
+    // Refuse if any removed claim anchor (^c-xxxxxx) is still cited by another card or index.
+    let anchor_re = Regex::new(r"\^(c-[0-9a-f]{6})\b").expect("static regex");
+    let mut orig_anchors: BTreeSet<String> = BTreeSet::new();
+    let mut final_anchors: BTreeSet<String> = BTreeSet::new();
+    for name in &sorted_names {
+        if let Some(orig) = originals.get(name) {
+            for cap in anchor_re.captures_iter(orig) {
+                orig_anchors.insert(cap[1].to_string());
+            }
+        }
+        if let Some(Some(fin)) = working.get(name) {
+            for cap in anchor_re.captures_iter(fin) {
+                final_anchors.insert(cap[1].to_string());
+            }
+        }
+    }
+    let removed_anchors: BTreeSet<String> =
+        orig_anchors.difference(&final_anchors).cloned().collect();
+    if !removed_anchors.is_empty() {
+        let mut docs_to_check: Vec<(String, String)> = Vec::new();
+        for name in &sorted_names {
+            if let Some(Some(fin)) = working.get(name) {
+                docs_to_check.push((name.clone(), fin.clone()));
+            }
+        }
+        for (_, rel) in card_paths(target, care) {
+            if originals.contains_key(&rel) {
+                continue;
+            }
+            if let Ok(Some(t)) = read_text_bounded(target, &rel, MAX_CARD_BYTES, true) {
+                docs_to_check.push((rel, t));
+            }
+        }
+        for idx_rel in &care.index_paths {
+            if let Ok(Some(t)) = read_text_bounded(target, idx_rel, MAX_CARD_BYTES, true) {
+                docs_to_check.push((idx_rel.clone(), t));
+            }
+        }
+        for (doc_path, content) in &docs_to_check {
+            for aid in &removed_anchors {
+                if content.contains(&format!("#^{aid}")) || content.contains(&format!("^{aid}")) {
+                    return Err(ProposalError::input(format!(
+                        "removed claim anchor ^{aid} is still cited in {doc_path}"
+                    )));
+                }
+            }
+        }
     }
 
     let mut mutations = Vec::new();
@@ -1054,6 +1179,61 @@ fn validate_live(target: &Path, proposal: &Map<String, Value>) -> Result<(), Pro
             .unwrap_or("");
         if live_digest != expected_before {
             return Err(ProposalError::state("source or index before-state drift"));
+        }
+    }
+    if let Some(sources) = proposal.get("sources").and_then(Value::as_array) {
+        for s in sources {
+            let Some(s_obj) = s.as_object() else {
+                continue;
+            };
+            let Some(path) = s_obj.get("path").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(expected_sha) = s_obj.get("sha256").and_then(Value::as_str) else {
+                continue;
+            };
+            check_relative(path).map_err(|e| e.with_exit(1))?;
+            let raw =
+                read_bounded(target, path, MAX_CARD_BYTES, true).map_err(|e| e.with_exit(1))?;
+            let live_sha = match raw {
+                Some(bytes) => sha256_hex(&bytes),
+                None => "absent".to_string(),
+            };
+            if live_sha != expected_sha {
+                return Err(ProposalError::state("source card changed since proposal"));
+            }
+        }
+    }
+    if let Some(ev_map) = proposal.get("evidence_digests").and_then(Value::as_object) {
+        for (ev_path, expected_val) in ev_map {
+            let Some(expected_sha) = expected_val.as_str() else {
+                continue;
+            };
+            check_relative(ev_path).map_err(|e| e.with_exit(1))?;
+            let raw =
+                read_bounded(target, ev_path, MAX_CARD_BYTES, true).map_err(|e| e.with_exit(1))?;
+            let live_sha = match raw {
+                Some(bytes) => sha256_hex(&bytes),
+                None => "absent".to_string(),
+            };
+            if live_sha != expected_sha {
+                return Err(ProposalError::state(
+                    "cited evidence changed since proposal",
+                ));
+            }
+        }
+    }
+    if schema == SCHEMA_V1 {
+        if let (Some(issue_id), Some(expected_fd)) = (
+            proposal.get("issue_id").and_then(Value::as_str),
+            proposal.get("finding_digest").and_then(Value::as_str),
+        ) {
+            let live_finding =
+                load_finding(target, &_care, issue_id).map_err(|e| e.with_exit(1))?;
+            let live_fd = sha256_hex(&canonical_json_bytes(&Value::Object(live_finding)));
+            if live_fd != expected_fd {
+                return Err(ProposalError::state("saved finding changed since proposal"));
+            }
         }
     }
     if schema == SCHEMA_PREF {
