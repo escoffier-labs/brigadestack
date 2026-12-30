@@ -1747,15 +1747,21 @@ fn run_plan_write(args: &WorkTaskPlanArgs) -> CommandOutcome {
     if let Some(ledger) = updated_ledger {
         session.ledger = ledger;
         if let Err(err) = session.commit() {
-            if let Some(prev) = prev_json {
-                let _ = fs::write(&json_path, prev);
-            } else {
-                let _ = fs::remove_file(&json_path);
-            }
-            if let Some(prev) = prev_md {
-                let _ = fs::write(&md_path, prev);
-            } else {
-                let _ = fs::remove_file(&md_path);
+            // `commit()` drops the lock on error; re-acquire the ledger lock before rolling back
+            // and only restore if no newer writer has already replaced `json_path`.
+            if let Ok(_rollback_guard) = LedgerSession::begin(&workspace) {
+                if fs::read_to_string(&json_path).ok().as_deref() == Some(receipt_json.as_str()) {
+                    if let Some(prev) = prev_json {
+                        let _ = fs::write(&json_path, prev);
+                    } else {
+                        let _ = fs::remove_file(&json_path);
+                    }
+                    if let Some(prev) = prev_md {
+                        let _ = fs::write(&md_path, prev);
+                    } else {
+                        let _ = fs::remove_file(&md_path);
+                    }
+                }
             }
             return emit_edge_or_ledger_error(&err, args.json);
         }
