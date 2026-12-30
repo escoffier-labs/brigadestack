@@ -270,11 +270,8 @@ impl Grant {
     fn terminal(&self) -> bool {
         !matches!(self.state.as_str(), "admitted" | "active")
     }
-    /// Every row check but the state and the policy fence.
-    fn authority(&self, now_ms: i64) -> Result<(), &'static str> {
-        if self.expired(now_ms) {
-            return Err("expired");
-        }
+    /// Whether the node is still the enrollment and token that admitted this.
+    fn owned(&self) -> Result<(), &'static str> {
         let Some((created_at, digest)) = &self.node else {
             return Err("node_revoked");
         };
@@ -284,6 +281,14 @@ impl Grant {
         if !same(digest, &self.node_generation) {
             return Err("node_rotated");
         }
+        Ok(())
+    }
+    /// Every row check but the state and the policy fence.
+    fn authority(&self, now_ms: i64) -> Result<(), &'static str> {
+        if self.expired(now_ms) {
+            return Err("expired");
+        }
+        self.owned()?;
         if self.reservation_id.is_some() || self.decision_id.is_some() {
             let live = self
                 .reservation
@@ -869,6 +874,10 @@ impl Command for Issue {
         };
         if g.terminal() {
             return refuse(refused_for("grant_ended"), Some(&g));
+        }
+        // Only admin and the sweep may end an earlier enrollment's grant.
+        if let Err(reason) = g.owned() {
+            return refuse(refused_for(reason), Some(&g));
         }
         if g.expired(now) {
             expire(tx, "grant_id=?2", t(&g.grant_id), now)?;

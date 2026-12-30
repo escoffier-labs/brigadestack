@@ -735,6 +735,56 @@ async fn a_long_policy_history_does_not_wedge_new_admissions() {
 }
 
 #[tokio::test]
+async fn issue_never_ends_a_grant_of_an_earlier_enrollment_or_token() {
+    let changes = [
+        ("node_reenrolled", "created_at", "2026-02-02T00:00:00+00:00"),
+        ("node_rotated", "token_sha256", ""),
+    ];
+    for (reason, column, value) in changes {
+        let f = Fixture::new(WorkerMode::Enforce);
+        let (_, admitted) = f.admit("run-1", 1).await;
+        let next = "worker-grant-next-token-0123456789";
+        let digest = registration::digest(next);
+        let (value, token) = if value.is_empty() {
+            (digest.as_str(), next)
+        } else {
+            (value, NODE)
+        };
+        f.sql(
+            &format!("UPDATE nodes SET {column}=?1 WHERE node_id='node-1'"),
+            &[&value],
+        );
+        f.at(3600);
+        let issue = json!({"action": "worker_grant_issue", "grant_id": admitted["grant_id"]});
+        let command = wg::Issue {
+            credential: brigade_hub::memory::Credential::Node {
+                id: "node-1".into(),
+                digest: registration::digest(token),
+            },
+            admin: f.store.admin_digest().into(),
+            grant_id: admitted["grant_id"].as_str().unwrap().into(),
+            digest: wg::mint_bearer().unwrap().1,
+            fenced: admitted["policy_version"].as_i64().unwrap(),
+            now_ms: (NOW + 3600) * 1000,
+        };
+        assert_eq!(f.run(command).await["body"]["reason"], reason);
+        assert_eq!(f.memory(token, issue).await.1["reason"], reason);
+        let row =
+            "SELECT count(*) FROM worker_memory_grants WHERE state='admitted' AND ended_ms IS NULL";
+        assert_eq!(f.count("fleet-hub.db", row), 1, "{reason}");
+        assert_eq!(f.sweep().await["expired"], 1, "the sweep still ends it");
+    }
+    // Its own overdue grant is ended by the attempt.
+    let f = Fixture::new(WorkerMode::Enforce);
+    let (_, admitted) = f.admit("run-1", 1).await;
+    f.at(3600);
+    let (status, body) = f.issue(&admitted["grant_id"]).await;
+    assert_eq!((status, &body["reason"]), (403, &json!("expired")));
+    let state = f.grant_state(&admitted["grant_id"]).await;
+    assert_eq!(state["ended_reason"], "unissued_expired");
+}
+
+#[tokio::test]
 async fn grants_that_cannot_serve_hold_no_slot() {
     let f = Fixture::new(WorkerMode::Enforce);
     for n in 1..=16 {
