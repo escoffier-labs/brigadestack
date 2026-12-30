@@ -2294,15 +2294,40 @@ fn outcome_status_json(target: &Path) -> Value {
         .map(|entries| entries.flatten().filter(|e| e.path().is_dir()).count())
         .unwrap_or(0);
     let receipts = scan_verify_receipts(target);
-    let eligible_count = receipts
+    let eligibility: Vec<bool> = receipts
         .iter()
-        .filter(|(_, receipt_file, obj)| {
+        .map(|(_, receipt_file, obj)| {
             crate::doctor::receipt_is_scorecard_eligible(
                 &Value::Object(obj.clone()),
                 receipt_file.parent(),
             )
         })
-        .count();
+        .collect();
+    let eligible_count = eligibility.iter().filter(|&&e| e).count();
+    let total_receipts = eligibility.len();
+    let ineligible_count = total_receipts.saturating_sub(eligible_count);
+    let ineligibility_rate = if total_receipts > 0 {
+        ineligible_count as f64 / total_receipts as f64
+    } else {
+        0.0
+    };
+    const RECENT_WINDOW_SIZE: usize = 20;
+    let window = &eligibility[..total_receipts.min(RECENT_WINDOW_SIZE)];
+    let window_count = window.len();
+    let window_eligible = window.iter().filter(|&&e| e).count();
+    let window_ineligible = window_count.saturating_sub(window_eligible);
+    let window_rate = if window_count > 0 {
+        window_ineligible as f64 / window_count as f64
+    } else {
+        0.0
+    };
+    let latest_receipt_window = json!({
+        "count": window_count,
+        "eligible_count": window_eligible,
+        "ineligible_count": window_ineligible,
+        "ineligibility_rate": window_rate,
+        "leading_ineligibility_reason": if window_ineligible > 0 { json!("ineligible") } else { Value::Null },
+    });
 
     let mut issues: Vec<Value> = Vec::new();
     if base.get("chain_valid").and_then(Value::as_bool) == Some(false) {
@@ -2334,6 +2359,12 @@ fn outcome_status_json(target: &Path) -> Value {
     let top_issue = issues.first().cloned().unwrap_or(Value::Null);
     base.insert("verify_run_count".to_string(), json!(verify_run_count));
     base.insert("eligible_receipt_count".to_string(), json!(eligible_count));
+    base.insert(
+        "ineligible_receipt_count".to_string(),
+        json!(ineligible_count),
+    );
+    base.insert("ineligibility_rate".to_string(), json!(ineligibility_rate));
+    base.insert("latest_receipt_window".to_string(), latest_receipt_window);
     base.insert("issue_count".to_string(), json!(issues.len()));
     base.insert("top_issue".to_string(), top_issue);
     base.insert("issues".to_string(), Value::Array(issues));
