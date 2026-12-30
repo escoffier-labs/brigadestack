@@ -401,7 +401,12 @@ pub fn apply_v2_op(
             if new_refs.len() > MAX_LIST {
                 return Err(ProposalError::input("evidence list limit exceeded"));
             }
-            let proof_count = new_refs.iter().filter(|r| resolved.contains(*r)).count();
+            let proof_count = new_refs
+                .iter()
+                .filter(|r| resolved.contains(*r))
+                .map(|r| crate::reflect::candidates::evidence_id(r))
+                .collect::<BTreeSet<_>>()
+                .len();
             let merged_vec: Vec<String> = new_refs.into_iter().collect();
             let mut updates = BTreeMap::new();
             updates.insert("evidence".to_string(), json!(merged_vec));
@@ -630,7 +635,9 @@ pub fn apply_v2_op(
                             && !crate::care::has_symlink_component(target, r)
                             && target.join(r).is_file())
                 })
-                .count();
+                .map(|r| crate::reflect::candidates::evidence_id(r))
+                .collect::<BTreeSet<_>>()
+                .len();
             let mut merged_anchors = reservations(&text)?;
             for a in reservations(&other_text)? {
                 merged_anchors.insert(a);
