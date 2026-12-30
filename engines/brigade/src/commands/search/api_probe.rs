@@ -8,7 +8,6 @@ use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 use brigade_fleet_client::error::FleetError;
-use brigade_fleet_client::home::Secret;
 use brigade_fleet_client::transport::{HubRequest, Transport};
 use serde_json::Value as JsonValue;
 
@@ -160,9 +159,7 @@ fn get_https(url: &str, key: Option<&str>) -> Result<(u16, Vec<u8>), String> {
         .enable_all()
         .build()
         .map_err(|_| "HTTPS client unavailable".to_string())?;
-    // The transport always sends `Authorization`; this service reads `X-API-Key`.
-    let token = Secret::default();
-    let mut request = HubRequest::new(Default::default(), url.to_string(), &token, TIMEOUT)
+    let mut request = HubRequest::without_token(Default::default(), url.to_string(), TIMEOUT)
         .limit(MAX_RESPONSE_BYTES);
     if let Some(key) = key {
         request = request.header("x-api-key", key.to_string());
