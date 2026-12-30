@@ -825,7 +825,51 @@ fn compose_v1(
         }
     }
 
-    // Match Python memory_proposals.py:707: delete the losing card on merge/supersede.
+    // Match Python memory_proposals.py:707: delete the losing card on merge/supersede,
+    // after verifying no non-index card links directly to the losing card.
+    let other_parts: Vec<String> = other.split('/').map(ToString::to_string).collect();
+    let surv_parts: Vec<String> = survivor.split('/').map(ToString::to_string).collect();
+    let link_re = Regex::new(r"\]\(([^)#\s]+)(#[^)\s]*)?(\s[^)]*)?\)").expect("static regex");
+    let wiki_re = Regex::new(r"\[\[([^\]|#]+)(?:[|#][^\]]*)?\]\]").expect("static regex");
+    let index_set: BTreeSet<&str> = care.index_paths.iter().map(String::as_str).collect();
+    let other_stem = Path::new(&other)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    for (_card_abs, card_rel) in crate::care::scan::card_paths(target, care) {
+        if card_rel == survivor || card_rel == other || index_set.contains(card_rel.as_str()) {
+            continue;
+        }
+        let Ok(Some(card_text)) = read_text_bounded(target, &card_rel, MAX_CARD_BYTES, true) else {
+            continue;
+        };
+        let card_dir = Path::new(&card_rel)
+            .parent()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        let card_parts: Vec<String> = card_dir
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        let rel_to_other = posix_relpath(&card_parts, &other_parts);
+        let has_md_link = link_re.captures_iter(&card_text).any(|caps| {
+            let dest = caps[1].trim_matches(|c| c == '<' || c == '>');
+            dest == rel_to_other || dest == other
+        });
+        let has_wiki_link = wiki_re.captures_iter(&card_text).any(|caps| {
+            let target_ref = caps[1].trim();
+            target_ref == other
+                || target_ref == rel_to_other
+                || (!other_stem.is_empty() && target_ref == other_stem)
+        });
+        if has_md_link || has_wiki_link {
+            return Err(ProposalError::input(format!(
+                "non-index card {card_rel} links to losing card {other}; update inbound links first"
+            )));
+        }
+    }
+
     let mut mutations = Vec::new();
     if surv_after != surv_text {
         mutations.push(make_change(
@@ -837,9 +881,6 @@ fn compose_v1(
     }
     mutations.push(make_change(target, &other, Some(&other_text), None));
     let mut index_fences = Map::new();
-    let other_parts: Vec<String> = other.split('/').map(ToString::to_string).collect();
-    let surv_parts: Vec<String> = survivor.split('/').map(ToString::to_string).collect();
-    let link_re = Regex::new(r"\]\(([^)#\s]+)(#[^)\s]*)?(\s[^)]*)?\)").expect("static regex");
     for idx_rel in &care.index_paths {
         if is_read_only(care, idx_rel) {
             continue;
