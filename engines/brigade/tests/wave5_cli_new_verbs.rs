@@ -348,10 +348,13 @@ fn care_install_status_uninstall_isolated_in_temp_dir() {
         .env("XDG_CONFIG_HOME", &xdg)
         .args(["care", "status", "--target"])
         .arg(&target)
-        .args(["--backend", "launchd"])
+        .args(["--backend", "launchd", "--json"])
         .output()
         .unwrap();
-    assert_eq!(launchd.status.code(), Some(3));
+    assert_eq!(launchd.status.code(), Some(0));
+    let launchd_json: serde_json::Value = serde_json::from_slice(&launchd.stdout).unwrap();
+    assert_eq!(launchd_json["backend"], "launchd");
+    assert_eq!(launchd_json["status"], "missing");
 }
 
 #[test]
@@ -441,13 +444,20 @@ fn runbook_plan_pin_run_and_closeout() {
         String::from_utf8_lossy(&close.stderr)
     );
 
-    let import_unported = brigade()
+    let import_res = brigade()
         .args(["runbook", "closeout", &run_id, "--target"])
         .arg(tmp.path())
-        .arg("--import-issues")
+        .args(["--import-issues", "--json"])
         .output()
         .unwrap();
-    assert_eq!(import_unported.status.code(), Some(3));
+    assert!(
+        import_res.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&import_res.stderr)
+    );
+    let import_json: serde_json::Value = serde_json::from_slice(&import_res.stdout).unwrap();
+    assert_eq!(import_json["import_issues"]["failed_step_count"], 0);
+    assert_eq!(import_json["import_issues"]["created"], 0);
 }
 
 #[test]
@@ -815,9 +825,12 @@ fn runbook_security_traversal_pin_shadowing_and_dry_run_gates() {
         .arg(&conseq_rb)
         .args(["--approved", "--dry-run", "--target"])
         .arg(tmp.path())
+        .arg("--json")
         .output()
         .unwrap();
-    assert_eq!(conseq_dry.status.code(), Some(3));
+    assert_eq!(conseq_dry.status.code(), Some(2));
+    let conseq_json: serde_json::Value = serde_json::from_slice(&conseq_dry.stdout).unwrap();
+    assert_eq!(conseq_json["status"], "verification-contract-incomplete");
 
     // step.cwd and timeout_seconds honored; run_id has no fractional seconds; receipt has approved/start_index.
     let sub_dir = tmp.path().join("sub");

@@ -1,0 +1,3 @@
+- Implemented `brigade runbook run` `verification_contract` validation, verifier execution (`command`/`argv`), timeout and budget tracking, rollback policies (`none`, `manual`, `git-restore`, `command`), and receipt signing (`digests.signature` / `digests.key_id`) in the Rust CLI.
+- Implemented `brigade runbook closeout --import-issues` (including `--dry-run`, deduplication, and dismissed-item skipping) in the Rust CLI.
+- Implemented `brigade care` `launchd` and `schtasks` backends for `install`, `status`, and `uninstall`, plus backend-specific schedule validation while preserving Wave 5 systemd security fixes.
