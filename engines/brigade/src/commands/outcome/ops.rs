@@ -840,6 +840,7 @@ pub(super) fn run_reconcile(args: &OutcomeReconcileArgs) -> CommandOutcome {
                     "prior_status": prior_status,
                     "new_status": dec.new_status,
                     "reason": dec.reason,
+                    "created_at": now_iso,
                     "ts": now_iso,
                 });
                 if let Ok(text) = serde_json::to_string_pretty(&receipt) {
@@ -849,9 +850,7 @@ pub(super) fn run_reconcile(args: &OutcomeReconcileArgs) -> CommandOutcome {
                     artifact_id.clone(),
                     object([
                         ("status", Value::str(dec.new_status)),
-                        ("last_action", Value::str(dec.action)),
                         ("last_action_ts", Value::str(now_iso.clone())),
-                        ("reason", Value::str(dec.reason.clone())),
                     ]),
                 );
                 applied.push(artifact_id.clone());
