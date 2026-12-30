@@ -8,9 +8,8 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use brigade_verify_engine::sha256::sha256_hex;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
