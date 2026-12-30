@@ -1000,9 +1000,13 @@ pub(super) fn run_reconcile(args: &OutcomeReconcileArgs) -> CommandOutcome {
                 "artifact_kind": artifact_kind,
                 "reason_code": super::proposals::REGRESSION_ROLLBACK,
                 "action": dec.action,
+                "prior_state": prior_status,
                 "prior_status": prior_status,
                 "new_status": dec.new_status,
                 "reason": dec.reason,
+                "helped": dec.helped,
+                "hurt": dec.hurt,
+                "score": dec.score,
             }));
         } else if decision_code == Some(super::proposals::REGRESSION_HOLD) {
             regression_holds += 1;
@@ -1012,9 +1016,13 @@ pub(super) fn run_reconcile(args: &OutcomeReconcileArgs) -> CommandOutcome {
                 "artifact_kind": artifact_kind,
                 "reason_code": super::proposals::REGRESSION_HOLD,
                 "action": dec.action,
+                "prior_state": prior_status,
                 "prior_status": prior_status,
                 "new_status": dec.new_status,
                 "reason": dec.reason,
+                "helped": dec.helped,
+                "hurt": dec.hurt,
+                "score": dec.score,
             }));
         }
 
