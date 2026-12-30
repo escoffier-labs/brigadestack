@@ -1,6 +1,7 @@
 //! `brigade memory care import-issues` (`memory_cmd.import_issues` -> `work_cmd.import_memory_care`).
 
 use crate::care::frontmatter::care_frontmatter;
+use crate::care::has_symlink_component;
 use crate::care::scan::card_paths;
 use crate::config::{self, DEFAULT_OUTPUT_PATH, MemoryCareConfig};
 use crate::fsio::{self, FileLock};
@@ -506,7 +507,16 @@ pub fn import_issues(target: &Path, dry_run: bool, json_output: bool) -> ImportI
         };
     }
 
-    let _lock = if !dry_run {
+    let inbox_rel = ".brigade/work/imports/inbox.jsonl";
+    if has_symlink_component(target, inbox_rel) {
+        return ImportIssuesResult {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: format!("error: refusing symlinked import inbox path: {inbox_rel}\n"),
+        };
+    }
+
+    let _locks = if !dry_run {
         if let Some(parent) = inbox.parent() {
             if let Err(err) = fs::create_dir_all(parent) {
                 return ImportIssuesResult {
@@ -515,16 +525,42 @@ pub fn import_issues(target: &Path, dry_run: bool, json_output: bool) -> ImportI
                     stderr: format!("error: import inbox persistence failed: {err}\n"),
                 };
             }
-            match FileLock::acquire(&parent.join(".inbox.lock"), LOCK_DEADLINE) {
-                Ok(guard) => Some(guard),
-                Err(err) => {
-                    return ImportIssuesResult {
-                        exit_code: 1,
-                        stdout: String::new(),
-                        stderr: format!("error: import inbox lock failed: {err}\n"),
-                    };
-                }
+            if has_symlink_component(target, inbox_rel) {
+                return ImportIssuesResult {
+                    exit_code: 1,
+                    stdout: String::new(),
+                    stderr: format!("error: refusing symlinked import inbox path: {inbox_rel}\n"),
+                };
             }
+            let in_scanner_run = std::env::var("BRIGADE_SCANNER_RUN_ID")
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false);
+            let run_lock = if in_scanner_run {
+                None
+            } else {
+                match FileLock::acquire(&parent.join("inbox.jsonl.lock"), LOCK_DEADLINE) {
+                    Ok(guard) => Some(guard),
+                    Err(err) => {
+                        return ImportIssuesResult {
+                            exit_code: 1,
+                            stdout: String::new(),
+                            stderr: format!("error: import inbox lock failed: {err}\n"),
+                        };
+                    }
+                }
+            };
+            let writer_lock =
+                match FileLock::acquire(&parent.join("inbox.jsonl.writer.lock"), LOCK_DEADLINE) {
+                    Ok(guard) => guard,
+                    Err(err) => {
+                        return ImportIssuesResult {
+                            exit_code: 1,
+                            stdout: String::new(),
+                            stderr: format!("error: import inbox lock failed: {err}\n"),
+                        };
+                    }
+                };
+            Some((run_lock, writer_lock))
         } else {
             None
         }
