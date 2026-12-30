@@ -1118,6 +1118,15 @@ pub(crate) fn run_sync_mcp(args: &OperatorSyncMcpArgs) -> CommandOutcome {
 
     let mut write_error: Option<String> = None;
     if args.write && gate_error.is_none() && counts["conflict"] == 0 {
+        let sp = state_path(&target);
+        if !path_confined_no_symlinks(&target, &sp) {
+            write_error = Some(format!(
+                "refusing to write MCP state outside workspace via symlink: {}",
+                sp.display()
+            ));
+        }
+    }
+    if args.write && gate_error.is_none() && counts["conflict"] == 0 && write_error.is_none() {
         for (adapter, dest_path, upserts, removes) in &planned_writes {
             if let Err(err) = write_native_servers(dest_path, adapter, upserts, removes) {
                 write_error = Some(err);
