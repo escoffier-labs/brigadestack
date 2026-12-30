@@ -370,3 +370,31 @@ def test_older_challenge_not_dropped_by_newer_challenge_on_other_inputs(tmp_path
     gate_code, gate_out, _ = _run_cli(capsys, ["proof", "gate", "--target", str(repo)])
     assert gate_code == 1
     assert "spec_challenge: balance_never_underflows" in gate_out
+
+
+def test_same_second_repin_resolves_spec_challenge(tmp_path: Path, monkeypatch, capsys) -> None:
+    repo = _make_repo(tmp_path)
+    _stub_kani(monkeypatch)
+
+    code, _, _ = _run_cli(
+        capsys,
+        [
+            "proof",
+            "challenge",
+            "balance_never_underflows",
+            "--summary",
+            "same-second challenge",
+            "--witness-cmd",
+            "sh -c 'exit 3'",
+            "--target",
+            str(repo),
+        ],
+    )
+    assert code == 0
+    shutil.rmtree(repo / ".codex", ignore_errors=True)
+    # No sleep: challenge uses whole-second Z timestamp, check uses fractional seconds.
+    gate_code, gate_out, _ = _run_cli(
+        capsys, ["proof", "gate", "--verify-fresh", "--allow-repin", "--target", str(repo)]
+    )
+    assert gate_code == 0
+    assert "GATE: PASS" in gate_out

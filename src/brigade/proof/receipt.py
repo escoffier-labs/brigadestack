@@ -547,11 +547,27 @@ def _read_lenient(path: Path) -> dict[str, Any] | None:
     return payload if isinstance(payload, dict) else None
 
 
+def _normalize_sort_stamp(stamp: str) -> str:
+    if stamp.endswith("+00:00"):
+        body = stamp[:-6]
+    elif stamp.endswith("Z"):
+        body = stamp[:-1]
+    else:
+        return stamp
+    if "." in body:
+        prefix, frac = body.split(".", 1)
+        if len(prefix) == 19 and frac and frac.isdigit():
+            return f"{prefix}.{frac.ljust(6, '0')}Z"
+    elif len(body) == 19:
+        return f"{body}.000000Z"
+    return stamp
+
+
 def _sort_key(payload: Mapping[str, Any], path: Path) -> tuple[str, str]:
     for key in ("started_at", "completed_at", "finished_at", "created_at"):
         value = payload.get(key)
         if isinstance(value, str) and value:
-            return value, path.parent.name
+            return _normalize_sort_stamp(value), path.parent.name
     # Undated receipts sort oldest so a corrupt/undated receipt never wins.
     return "0000", path.parent.name
 

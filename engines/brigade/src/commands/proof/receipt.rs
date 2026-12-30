@@ -577,6 +577,27 @@ pub(super) fn stale_fields(
 
 const LOCKED_DIGEST_KEYS: [&str; 3] = ["policy_digest", "spec_digest", "build_config_digest"];
 
+fn normalize_sort_stamp(stamp: &str) -> String {
+    let trimmed = stamp
+        .strip_suffix("+00:00")
+        .or_else(|| stamp.strip_suffix('Z'));
+    let Some(body) = trimmed else {
+        return stamp.to_string();
+    };
+    if let Some((prefix, frac)) = body.split_once('.') {
+        if prefix.len() == 19 && !frac.is_empty() && frac.bytes().all(|b| b.is_ascii_digit()) {
+            let mut padded = frac.to_string();
+            while padded.len() < 6 {
+                padded.push('0');
+            }
+            return format!("{prefix}.{padded}Z");
+        }
+    } else if body.len() == 19 {
+        return format!("{body}.000000Z");
+    }
+    stamp.to_string()
+}
+
 fn is_sanity(payload: &Payload) -> bool {
     text(payload, "receipt_kind") == Some("sanity")
         || matches!(text(payload, "status"), Some("SANITY_PASS" | "SANITY_FAIL"))
@@ -637,11 +658,11 @@ pub(super) fn latest(target: &Path, target_id: &str) -> Result<Option<Payload>, 
                 if py_str(payload.get("target_id")) != target_id || is_sanity(payload) {
                     continue;
                 }
-                ["started_at", "completed_at", "finished_at", "created_at"]
+                let raw = ["started_at", "completed_at", "finished_at", "created_at"]
                     .iter()
                     .find_map(|key| text(payload, key).filter(|value| !value.is_empty()))
-                    .unwrap_or("0000")
-                    .to_string()
+                    .unwrap_or("0000");
+                normalize_sort_stamp(raw)
             }
         };
         entries.push(((stamp, run_id), payload));

@@ -883,3 +883,23 @@ fn unrelated_non_utf8_filename_in_base_does_not_block_gate() {
     fixture.proof(&["check"]).expect(0, "STATUS: PROVED");
     fixture.proof(&["gate"]).expect(0, "GATE: PASS");
 }
+
+#[test]
+fn same_second_repin_resolves_spec_challenge() {
+    let fixture = Fixture::kani();
+    fixture
+        .proof(&[
+            "challenge",
+            "balance_never_underflows",
+            "--summary",
+            "same-second challenge",
+            "--witness-cmd",
+            "sh -c 'exit 3'",
+        ])
+        .expect(0, "SPEC_CHALLENGE");
+    let _ = std::fs::remove_dir_all(fixture.repo.join(".codex"));
+    // Immediately re-pin with no sleep so both receipts can land in the same UTC second.
+    fixture
+        .proof(&["gate", "--verify-fresh", "--allow-repin"])
+        .expect(0, "GATE: PASS");
+}
