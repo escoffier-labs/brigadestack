@@ -623,9 +623,39 @@ pub(super) fn run_rank(args: &OutcomeRankArgs) -> CommandOutcome {
 
     let now_ts = Timestamp::now();
     let recency_weights: BTreeMap<String, (f64, f64)> = if let Some(hl) = half_life_days {
-        let mut acc: BTreeMap<String, (f64, f64)> = BTreeMap::new();
+        let mut keyed: BTreeMap<(String, String, String, String), &OutcomeRecord> = BTreeMap::new();
+        let mut unkeyed: Vec<&OutcomeRecord> = Vec::new();
         for rec in &records {
+            let ev = canonicalize_evidence_ref(rec, &aliases);
+            if ev.is_empty() {
+                unkeyed.push(rec);
+                continue;
+            }
+            let key = (
+                rec.artifact_id.clone(),
+                rec.source.clone(),
+                ev,
+                rec.task_id.clone(),
+            );
+            match keyed.get(&key) {
+                None => {
+                    keyed.insert(key, rec);
+                }
+                Some(existing) => {
+                    if rec.attribution_source == AttributionSource::CallerTyped
+                        && existing.attribution_source != AttributionSource::CallerTyped
+                    {
+                        keyed.insert(key, rec);
+                    }
+                }
+            }
+        }
+        let mut acc: BTreeMap<String, (f64, f64)> = BTreeMap::new();
+        for rec in keyed.into_values().chain(unkeyed) {
             if rec.signal_value == 0 {
+                continue;
+            }
+            if rec.signal_value > 0 && rec.attribution_source == AttributionSource::SessionObserved {
                 continue;
             }
             let age_days = Timestamp::parse_iso(&rec.ts)
