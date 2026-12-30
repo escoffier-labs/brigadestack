@@ -309,6 +309,47 @@ sed 's/Alice Example/[PERSON]/g' "$4"
         stderr(&policy_redact)
     );
     assert_eq!(stdout(&policy_redact), "Contact [PERSON] for the deploy.\n");
+
+    // backends.opf.action takes precedence over rules["opf-pii"] on the same policy.
+    let warn_policy = tmp.path().join("opf-warn-policy.json");
+    let warn_policy_json = serde_json::json!({
+        "extends": "public-content",
+        "rules": {
+            "opf-pii": "redact"
+        },
+        "backends": {
+            "opf": {
+                "enabled": true,
+                "bin": mock_opf.to_str().unwrap(),
+                "device": "cpu",
+                "action": "warn"
+            }
+        }
+    });
+    fs::write(
+        &warn_policy,
+        serde_json::to_string(&warn_policy_json).unwrap(),
+    )
+    .unwrap();
+    let warn_redact = brigade_with_env(
+        &[
+            "guard",
+            "redact",
+            doc.to_str().unwrap(),
+            "--policy",
+            warn_policy.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(
+        warn_redact.status.success(),
+        "stderr={}",
+        stderr(&warn_redact)
+    );
+    assert_eq!(
+        stdout(&warn_redact),
+        "Contact Alice Example for the deploy.\n"
+    );
 }
 
 // ---------------------------------------------------------------------------
