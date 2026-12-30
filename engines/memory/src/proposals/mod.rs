@@ -1140,6 +1140,13 @@ fn read_evidence_ref_bytes(target: &Path, r: &str) -> Result<Option<Vec<u8>>, Pr
         return crate::reflect::io::read_bytes(&bundle_path, MAX_CARD_BYTES, true, false)
             .map_err(|_| ProposalError::input("op evidence does not resolve"));
     }
+    if !r.starts_with("receipt:") {
+        if let Ok(rel) = check_relative(r) {
+            if let Some(bytes) = read_bounded(target, &rel, MAX_CARD_BYTES, true)? {
+                return Ok(Some(bytes));
+            }
+        }
+    }
     let trimmed = r
         .strip_prefix("receipt:")
         .unwrap_or(r)
