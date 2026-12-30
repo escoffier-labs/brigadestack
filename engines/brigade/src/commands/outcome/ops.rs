@@ -1216,11 +1216,27 @@ fn atomic_replace_file(target: &Path, body: &[u8]) -> Result<(), String> {
         std::process::id(),
         nanos
     ));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
+    let mut open_opts = OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mode = fs::metadata(target)
+            .map(|m| m.permissions().mode() & 0o777)
+            .unwrap_or(0o600);
+        open_opts.mode(mode);
+    }
+    let mut file = open_opts
         .open(&tmp_path)
         .map_err(|e| format!("could not create temp ledger file: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = fs::metadata(target) {
+            let mode = meta.permissions().mode() & 0o777;
+            let _ = file.set_permissions(fs::Permissions::from_mode(mode));
+        }
+    }
     if let Err(e) = file.write_all(body).and_then(|()| file.sync_all()) {
         let _ = fs::remove_file(&tmp_path);
         return Err(format!("could not write temp ledger file: {e}"));
